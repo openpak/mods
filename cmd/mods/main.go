@@ -12,6 +12,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -32,11 +35,13 @@ func main() {
 	if dbURL == "" || len(key) < 16 {
 		log.Fatal("MODS_DATABASE_URL and MODS_INTERNAL_KEY (>=16 bytes) must be set")
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		log.Fatalf("database: %v", err)
 	}
+	defer closeStore(pool.Close)
 	if err := store.Migrate(ctx, pool); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -49,5 +54,14 @@ func main() {
 	srv := api.New(st, envOr("WEBSITE_URL", "https://openpak.org"), key)
 	addr := envOr("MODS_HTTP_ADDR", ":20030")
 	log.Printf("mods listening %s", addr)
-	log.Fatal(http.ListenAndServe(addr, httplog.Middleware(srv)))
+	httpSrv := &http.Server{Addr: addr, Handler: httplog.Middleware(srv)}
+	errs := make(chan error, 1)
+	go func() { errs <- httpSrv.ListenAndServe() }()
+	select {
+	case err := <-errs:
+		log.Fatalf("listener stopped: %v", err)
+	case <-ctx.Done():
+	}
+	stop()
+	drain(6*time.Second, httpSrv)
 }
